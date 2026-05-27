@@ -1,0 +1,611 @@
+#!/usr/bin/env python3
+"""
+ollathink — transparent thinking-normalization proxy for Ollama.
+
+Hybrid "thinking" models (Qwen3*, DeepSeek-R1, QwQ, gpt-oss, MiniMax-M2, GLM-Z…)
+default to chain-of-thought. Two recurring headaches:
+
+  1. They return an EMPTY `response` unless the request carries `think: false`.
+  2. Their <think>…</think> blocks pollute output and break scoring/parsing.
+
+ollathink sits in the proxy chain (client → ollathink → ollafifo/ollasecret →
+ollama) and fixes both, transparently:
+
+  * auto-injects `think: false` for hybrid models on /api/generate and /api/chat
+    (only when the client did not set `think` itself), and
+  * strips (or separates) <think>/<thinking>/<reasoning> blocks from responses —
+    streaming and non-streaming, native /api/* and OpenAI /v1/chat/completions.
+
+Single file, Python stdlib only. Same spirit as ollafifo / ollasecret / ollaroute.
+"""
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import os
+import re
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+VERSION = "0.1.0"
+
+# ── Hybrid-model detection ────────────────────────────────────────────────────
+# Names that default to thinking and need think:false (lowercased substring/regex).
+HYBRID_PATTERNS = [
+    r"\bqwq\b",
+    r"qwen3",            # qwen3, qwen3.5/3.6/3.7 — thinking by default
+    r"deepseek[-_.]?r1",
+    r"\br1\b",
+    r"gpt-?oss",
+    r"minimax[-_.]?m2",
+    r"glm[-_.]?z",       # glm-z1 reasoning line
+    r"magistral",
+    r"phi-?4-?reasoning",
+    r"cogito",
+    r"reasoning",
+    r"thinking",
+]
+# Names that look hybrid but DON'T think by default → never inject think:false.
+# (e.g. qwen3 *instruct* / *base* variants — see fleet memory.)
+EXCLUDE_PATTERNS = [
+    r"instruct",
+    r"\bbase\b",
+    r"no-?think",
+    r"non-?thinking",
+]
+
+_extra = os.environ.get("OLLATHINK_HYBRID", "").strip()
+if _extra:
+    HYBRID_PATTERNS += [re.escape(p.strip().lower()) for p in _extra.split(",") if p.strip()]
+
+_HYBRID_RE = re.compile("|".join(HYBRID_PATTERNS), re.I)
+_EXCLUDE_RE = re.compile("|".join(EXCLUDE_PATTERNS), re.I)
+
+
+def is_hybrid(model: str | None) -> bool:
+    if not model:
+        return False
+    name = model.lower()
+    if _EXCLUDE_RE.search(name):
+        return False
+    return bool(_HYBRID_RE.search(name))
+
+
+# ── Streaming <think> stripper ────────────────────────────────────────────────
+OPEN_TAGS = ["<think>", "<thinking>", "<reasoning>"]
+CLOSE_TAGS = ["</think>", "</thinking>", "</reasoning>"]
+
+
+def _max_partial_suffix(buf: str, tags: list[str]) -> int:
+    """Longest suffix of buf that is a strict prefix of any tag (could complete later)."""
+    best = 0
+    for tag in tags:
+        # try the largest k (< len(tag)) where buf ends with tag[:k]
+        k = min(len(buf), len(tag) - 1)
+        while k > 0:
+            if buf.endswith(tag[:k]):
+                best = max(best, k)
+                break
+            k -= 1
+    return best
+
+
+class ThinkStripper:
+    """Feed incremental text; emit text with <think> regions removed.
+
+    Robust to tags split across chunk boundaries. Optionally captures the
+    removed reasoning (for `separate` mode).
+    """
+
+    def __init__(self, capture: bool = False):
+        self.in_think = False
+        self.buf = ""
+        self.capture = capture
+        self.reasoning: list[str] = []
+
+    def feed(self, text: str) -> str:
+        self.buf += text
+        out = []
+        while True:
+            if not self.in_think:
+                idx, tag = _earliest(self.buf, OPEN_TAGS)
+                if idx == -1:
+                    keep = _max_partial_suffix(self.buf, OPEN_TAGS)
+                    if keep:
+                        out.append(self.buf[:-keep])
+                        self.buf = self.buf[-keep:]
+                    else:
+                        out.append(self.buf)
+                        self.buf = ""
+                    break
+                out.append(self.buf[:idx])
+                self.buf = self.buf[idx + len(tag):]
+                self.in_think = True
+            else:
+                idx, tag = _earliest(self.buf, CLOSE_TAGS)
+                if idx == -1:
+                    keep = _max_partial_suffix(self.buf, CLOSE_TAGS)
+                    if self.capture and len(self.buf) > keep:
+                        self.reasoning.append(self.buf[:len(self.buf) - keep])
+                    self.buf = self.buf[-keep:] if keep else ""
+                    break
+                if self.capture:
+                    self.reasoning.append(self.buf[:idx])
+                self.buf = self.buf[idx + len(tag):]
+                self.in_think = False
+        return "".join(out)
+
+    def flush(self) -> str:
+        # Stream ended. A leftover partial that never completed is emitted as
+        # literal text (only if we're outside a think block).
+        tail = "" if self.in_think else self.buf
+        self.buf = ""
+        return tail
+
+    def reasoning_text(self) -> str:
+        return "".join(self.reasoning)
+
+
+def _earliest(s: str, tags: list[str]) -> tuple[int, str]:
+    best_idx, best_tag = -1, ""
+    for tag in tags:
+        i = s.find(tag)
+        if i != -1 and (best_idx == -1 or i < best_idx):
+            best_idx, best_tag = i, tag
+    return best_idx, best_tag
+
+
+def strip_full(text: str, mode: str = "strip") -> tuple[str, str]:
+    """Non-streaming strip. Returns (clean_text, reasoning_text)."""
+    if mode == "keep":
+        return text, ""
+    s = ThinkStripper(capture=(mode == "separate"))
+    out = s.feed(text) + s.flush()
+    return out, s.reasoning_text()
+
+
+# ── Proxy ─────────────────────────────────────────────────────────────────────
+HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+              "te", "trailers", "transfer-encoding", "upgrade", "content-length"}
+
+
+class ProxyHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    # silence default logging; we print our own one-liners
+    def log_message(self, *a):  # noqa: D401
+        if self.server.verbose:  # type: ignore[attr-defined]
+            sys.stderr.write("[ollathink] " + (a[0] % a[1:]) + "\n")
+
+    def do_GET(self):
+        self._proxy("GET")
+
+    def do_POST(self):
+        self._proxy("POST")
+
+    def do_DELETE(self):
+        self._proxy("DELETE")
+
+    # ---- core ----
+    def _proxy(self, method: str):
+        srv = self.server  # type: ignore[assignment]
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else b""
+
+        path = self.path
+        injected = False
+        if method == "POST" and body and path.startswith(("/api/generate", "/api/chat")):
+            body, injected = self._maybe_inject_think(body, path, srv.think_mode)
+
+        # forward headers minus hop-by-hop + accept-encoding (we want plaintext)
+        fwd = {k: v for k, v in self.headers.items()
+               if k.lower() not in HOP_BY_HOP and k.lower() != "accept-encoding"}
+        fwd["Host"] = f"{srv.up_host}:{srv.up_port}"
+        if body:
+            fwd["Content-Length"] = str(len(body))
+
+        try:
+            conn = http.client.HTTPConnection(srv.up_host, srv.up_port, timeout=srv.timeout)
+            conn.request(method, path, body=body or None, headers=fwd)
+            resp = conn.getresponse()
+        except Exception as e:  # upstream unreachable
+            msg = json.dumps({"error": f"ollathink: upstream {srv.up_host}:{srv.up_port} unreachable: {e}"}).encode()
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(msg)))
+            self.end_headers()
+            self.wfile.write(msg)
+            return
+
+        ctype = (resp.getheader("Content-Type") or "").lower()
+        is_chat = path.startswith("/api/chat")
+        is_openai = path.startswith("/v1/")
+
+        # Decide streaming vs whole-body by content type.
+        if "x-ndjson" in ctype:
+            self._relay_ndjson(resp, is_chat, srv.mode, injected)
+        elif "text/event-stream" in ctype:
+            self._relay_sse(resp, srv.mode, injected)
+        else:
+            self._relay_whole(resp, path, is_chat, is_openai, srv.mode, injected)
+        conn.close()
+
+    def _maybe_inject_think(self, body: bytes, path: str, think_mode: str):
+        if think_mode == "leave":
+            return body, False
+        try:
+            obj = json.loads(body)
+        except Exception:
+            return body, False
+        model = obj.get("model")
+        force = think_mode == "false"
+        if "think" in obj and not force:
+            return body, False  # respect explicit client choice
+        if force or is_hybrid(model):
+            obj["think"] = False
+            return json.dumps(obj).encode(), True
+        return body, False
+
+    # ---- response relays ----
+    def _start(self, resp, extra: dict[str, str] | None = None):
+        self.send_response(resp.status)
+        for k, v in resp.getheaders():
+            if k.lower() in HOP_BY_HOP:
+                continue
+            self.send_header(k, v)
+        if extra:
+            for k, v in extra.items():
+                self.send_header(k, v)
+        # we stream chunked when length unknown
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+
+    def _chunk(self, data: bytes):
+        if not data:
+            return
+        self.wfile.write(f"{len(data):X}\r\n".encode() + data + b"\r\n")
+        self.wfile.flush()
+
+    def _end_chunks(self):
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+
+    def _relay_ndjson(self, resp, is_chat: bool, mode: str, injected: bool):
+        self._start(resp, {"X-Ollathink": f"ndjson;think_injected={int(injected)}"})
+        stripper = ThinkStripper(capture=(mode == "separate"))
+        keep = mode == "keep"
+        buf = b""
+        while True:
+            chunk = resp.read(4096)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                self._emit_ndjson_line(line, is_chat, stripper, keep)
+        if buf.strip():
+            self._emit_ndjson_line(buf, is_chat, stripper, keep)
+        self._end_chunks()
+
+    def _emit_ndjson_line(self, line: bytes, is_chat: bool, stripper: ThinkStripper, keep: bool):
+        s = line.strip()
+        if not s:
+            return
+        try:
+            obj = json.loads(s)
+        except Exception:
+            self._chunk(line + b"\n")
+            return
+        if not keep:
+            if is_chat and isinstance(obj.get("message"), dict):
+                c = obj["message"].get("content", "")
+                obj["message"]["content"] = stripper.feed(c)
+            elif "response" in obj:
+                obj["response"] = stripper.feed(obj.get("response", ""))
+        self._chunk((json.dumps(obj) + "\n").encode())
+
+    def _relay_sse(self, resp, mode: str, injected: bool):
+        self._start(resp, {"X-Ollathink": f"sse;think_injected={int(injected)}"})
+        stripper = ThinkStripper(capture=(mode == "separate"))
+        keep = mode == "keep"
+        buf = b""
+        while True:
+            chunk = resp.read(4096)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                self._emit_sse_line(line, stripper, keep)
+        if buf:
+            self._emit_sse_line(buf, stripper, keep)
+        self._end_chunks()
+
+    def _emit_sse_line(self, line: bytes, stripper: ThinkStripper, keep: bool):
+        s = line.decode("utf-8", "replace")
+        if keep or not s.startswith("data:"):
+            self._chunk(line + b"\n")
+            return
+        payload = s[5:].strip()
+        if payload == "[DONE]" or not payload:
+            self._chunk(line + b"\n")
+            return
+        try:
+            obj = json.loads(payload)
+            for ch in obj.get("choices", []):
+                delta = ch.get("delta") or {}
+                if "content" in delta and delta["content"]:
+                    delta["content"] = stripper.feed(delta["content"])
+            self._chunk((f"data: {json.dumps(obj)}\n").encode())
+        except Exception:
+            self._chunk(line + b"\n")
+
+    def _relay_whole(self, resp, path, is_chat, is_openai, mode, injected):
+        raw = resp.read()
+        reasoning = ""
+        if mode != "keep" and (raw.strip().startswith(b"{")):
+            try:
+                obj = json.loads(raw)
+                if is_openai:
+                    for ch in obj.get("choices", []):
+                        msg = ch.get("message") or {}
+                        if "content" in msg and isinstance(msg["content"], str):
+                            clean, r = strip_full(msg["content"], mode)
+                            msg["content"] = clean
+                            reasoning = reasoning or r
+                            if mode == "separate" and r:
+                                msg["reasoning_content"] = r
+                elif is_chat and isinstance(obj.get("message"), dict):
+                    clean, r = strip_full(obj["message"].get("content", ""), mode)
+                    obj["message"]["content"] = clean
+                    reasoning = r
+                    if mode == "separate" and r:
+                        obj["message"]["thinking"] = r
+                elif "response" in obj:
+                    clean, r = strip_full(obj.get("response", ""), mode)
+                    obj["response"] = clean
+                    reasoning = r
+                    if mode == "separate" and r:
+                        obj["thinking"] = r
+                raw = json.dumps(obj).encode()
+            except Exception:
+                pass
+        extra = {"X-Ollathink": f"whole;think_injected={int(injected)}"}
+        if reasoning:
+            extra["X-Ollathink-Reasoning-Chars"] = str(len(reasoning))
+        self.send_response(resp.status)
+        for k, v in resp.getheaders():
+            if k.lower() in HOP_BY_HOP or k.lower() == "content-length":
+                continue
+            self.send_header(k, v)
+        for k, v in extra.items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+def make_server(listen: str, upstream: str, mode: str, think_mode: str,
+                timeout: float = 600.0, verbose: bool = False) -> ThreadingHTTPServer:
+    host, _, port = listen.rpartition(":")
+    up = urlparse(upstream if "://" in upstream else "http://" + upstream)
+    httpd = ThreadingHTTPServer((host or "127.0.0.1", int(port)), ProxyHandler)
+    httpd.up_host = up.hostname or "127.0.0.1"   # type: ignore[attr-defined]
+    httpd.up_port = up.port or 11434             # type: ignore[attr-defined]
+    httpd.mode = mode                            # type: ignore[attr-defined]
+    httpd.think_mode = think_mode                # type: ignore[attr-defined]
+    httpd.timeout = timeout                      # type: ignore[attr-defined]
+    httpd.verbose = verbose                      # type: ignore[attr-defined]
+    return httpd
+
+
+# ── CLI ───────────────────────────────────────────────────────────────────────
+def cmd_serve(args):
+    httpd = make_server(args.listen, args.upstream, args.mode, args.think,
+                        timeout=args.timeout, verbose=args.verbose)
+    print(f"ollathink {VERSION}  listen=http://{args.listen}  upstream={args.upstream}")
+    print(f"  mode={args.mode}  think={args.think}  "
+          f"(hybrid → think:false on /api/generate,/api/chat; strip <think> everywhere)")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nbye")
+
+
+def cmd_scan(args):
+    up = urlparse(args.upstream if "://" in args.upstream else "http://" + args.upstream)
+    try:
+        conn = http.client.HTTPConnection(up.hostname, up.port or 11434, timeout=8)
+        conn.request("GET", "/api/tags")
+        data = json.loads(conn.getresponse().read())
+    except Exception as e:
+        print(f"cannot reach upstream {args.upstream}: {e}", file=sys.stderr)
+        return 1
+    models = data.get("models", [])
+    if not models:
+        print("no models found")
+        return 0
+    width = max(len(m["name"]) for m in models)
+    print(f"{'MODEL'.ljust(width)}  THINKING?")
+    print(f"{'-'*width}  ---------")
+    for m in sorted(models, key=lambda x: x["name"]):
+        tag = "hybrid → think:false" if is_hybrid(m["name"]) else "—"
+        print(f"{m['name'].ljust(width)}  {tag}")
+    return 0
+
+
+def cmd_strip(args):
+    text = sys.stdin.read()
+    clean, reasoning = strip_full(text, args.mode)
+    sys.stdout.write(clean)
+    if args.mode == "separate" and reasoning:
+        sys.stderr.write("\n--- reasoning (stripped) ---\n" + reasoning + "\n")
+    return 0
+
+
+def cmd_selftest(args):
+    return run_selftest()
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="ollathink", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("-V", "--version", action="version", version=f"ollathink {VERSION}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("serve", help="run the normalizing proxy")
+    s.add_argument("--listen", default=os.environ.get("OLLATHINK_LISTEN", "127.0.0.1:11533"))
+    s.add_argument("--upstream", default=os.environ.get("OLLATHINK_UPSTREAM", "127.0.0.1:11434"))
+    s.add_argument("--mode", choices=["strip", "keep", "separate"],
+                   default=os.environ.get("OLLATHINK_MODE", "strip"),
+                   help="strip (remove <think>), keep (passthrough), separate (move to field/header)")
+    s.add_argument("--think", choices=["auto", "false", "leave"],
+                   default=os.environ.get("OLLATHINK_THINK", "auto"),
+                   help="auto: inject think:false only for hybrid models; false: always; leave: never")
+    s.add_argument("--timeout", type=float, default=600.0)
+    s.add_argument("--verbose", action="store_true")
+    s.set_defaults(func=cmd_serve)
+
+    sc = sub.add_parser("scan", help="classify upstream models as thinking-hybrid or not")
+    sc.add_argument("--upstream", default=os.environ.get("OLLATHINK_UPSTREAM", "127.0.0.1:11434"))
+    sc.set_defaults(func=cmd_scan)
+
+    st = sub.add_parser("strip", help="filter: strip <think> blocks from stdin → stdout")
+    st.add_argument("--mode", choices=["strip", "keep", "separate"], default="strip")
+    st.set_defaults(func=cmd_strip)
+
+    t = sub.add_parser("selftest", help="run built-in end-to-end test (no Ollama needed)")
+    t.set_defaults(func=cmd_selftest)
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    return args.func(args) or 0
+
+
+# ── Self-test (mock upstream, real proxy, in-process) ──────────────────────────
+def run_selftest() -> int:
+    from http.server import BaseHTTPRequestHandler as _BH
+
+    captured = {}  # path -> last request body (dict)
+
+    class Mock(_BH):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path == "/api/tags":
+                body = json.dumps({"models": [
+                    {"name": "qwen3:30b"},
+                    {"name": "qwen3:30b-a3b-instruct-2507"},  # excluded
+                    {"name": "deepseek-r1:7b"},
+                    {"name": "llama3.3:70b"},
+                ]}).encode()
+                self._send(body, "application/json")
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n)
+            try:
+                captured[self.path] = json.loads(raw)
+            except Exception:
+                captured[self.path] = {}
+            if self.path == "/api/chat":
+                # stream NDJSON; tags split awkwardly across chunks
+                pieces = ["<thi", "nk>let me ", "reason</thi", "nk>Hello", " world"]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for i, pc in enumerate(pieces):
+                    obj = {"model": "qwen3:30b", "message": {"role": "assistant", "content": pc},
+                           "done": False}
+                    self._chunk((json.dumps(obj) + "\n").encode())
+                self._chunk((json.dumps({"model": "qwen3:30b",
+                                         "message": {"role": "assistant", "content": ""},
+                                         "done": True}) + "\n").encode())
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            elif self.path == "/api/generate":
+                body = json.dumps({"model": "deepseek-r1:7b",
+                                   "response": "<think>deep thoughts</think>42",
+                                   "done": True}).encode()
+                self._send(body, "application/json")
+            elif self.path == "/v1/chat/completions":
+                body = json.dumps({"choices": [{"message": {"role": "assistant",
+                                   "content": "<reasoning>hmm</reasoning>OK"}}]}).encode()
+                self._send(body, "application/json")
+
+        def _chunk(self, d):
+            self.wfile.write(f"{len(d):X}\r\n".encode() + d + b"\r\n")
+            self.wfile.flush()
+
+        def _send(self, body, ctype):
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    mock = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
+    mp = mock.server_address[1]
+    threading.Thread(target=mock.serve_forever, daemon=True).start()
+
+    proxy = make_server("127.0.0.1:0", f"127.0.0.1:{mp}", mode="strip", think_mode="auto")
+    pp = proxy.server_address[1]
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+
+    passed, failed = [], []
+
+    def check(name, cond, detail=""):
+        (passed if cond else failed).append(name)
+        mark = "✓" if cond else "✗"
+        print(f"  {mark} {name}" + (f"  ({detail})" if detail and not cond else ""))
+
+    def post(path, obj):
+        c = http.client.HTTPConnection("127.0.0.1", pp, timeout=10)
+        c.request("POST", path, body=json.dumps(obj).encode(),
+                  headers={"Content-Type": "application/json"})
+        r = c.getresponse()
+        return r, r.read()
+
+    print(f"ollathink {VERSION} self-test")
+    print("streaming /api/chat (hybrid, tags split across chunks):")
+    r, data = post("/api/chat", {"model": "qwen3:30b", "messages": [{"role": "user", "content": "hi"}]})
+    content = "".join(json.loads(l)["message"]["content"]
+                      for l in data.decode().splitlines() if l.strip())
+    check("think:false injected for qwen3:30b", captured.get("/api/chat", {}).get("think") is False,
+          repr(captured.get("/api/chat")))
+    check("streamed <think> fully stripped", content == "Hello world", repr(content))
+
+    print("non-streaming /api/generate (deepseek-r1):")
+    r, data = post("/api/generate", {"model": "deepseek-r1:7b", "prompt": "?"})
+    obj = json.loads(data)
+    check("think:false injected for deepseek-r1", captured.get("/api/generate", {}).get("think") is False)
+    check("response <think> stripped", obj.get("response") == "42", repr(obj.get("response")))
+
+    print("OpenAI /v1/chat/completions (reasoning leak in content):")
+    r, data = post("/v1/chat/completions", {"model": "qwen3:30b", "messages": []})
+    obj = json.loads(data)
+    check("v1 content <reasoning> stripped",
+          obj["choices"][0]["message"]["content"] == "OK",
+          repr(obj["choices"][0]["message"]["content"]))
+
+    print("exclusion rule (instruct must NOT be flagged hybrid):")
+    check("qwen3-instruct excluded", not is_hybrid("qwen3:30b-a3b-instruct-2507"))
+    check("plain llama not hybrid", not is_hybrid("llama3.3:70b"))
+    check("qwen3 base hybrid", is_hybrid("qwen3:30b"))
+
+    print(f"\n{len(passed)} passed, {len(failed)} failed"
+          + (": " + ", ".join(failed) if failed else ""))
+    return 0 if not failed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
